@@ -1,9 +1,14 @@
 package conn
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"net/http"
+	"sync"
+	"sync/atomic"
 
 	"github.com/gorilla/websocket"
 	"github.com/jackc/pgx/v5"
@@ -12,6 +17,14 @@ import (
 	"github.com/tristanbatchler/TwilightGroveOnline/server/pkg/packets"
 	"google.golang.org/protobuf/proto"
 )
+
+// How big a single message from a client can be. Game messages are tiny. Only admins upload whole levels.
+const (
+	maxMessageBytes      = 16 * 1024
+	maxAdminMessageBytes = 32 * 1024 * 1024
+)
+
+var errMessageTooBig = errors.New("message too big")
 
 type WebSocketClient struct {
 	id                       uint32
@@ -22,6 +35,10 @@ type WebSocketClient struct {
 	dbTx                     *central.DbTx
 	state                    central.ClientStateHandler
 	logger                   *log.Logger
+	remoteIp                 string
+	isAdmin                  atomic.Bool // Whether the client is in the admin state
+	closeOnce                sync.Once
+	closedChan               chan struct{} // Closed when the connection is, to stop the write pump
 }
 
 func NewWebSocketClient(hub *central.Hub, writer http.ResponseWriter, request *http.Request) (central.ClientInterfacer, error) {
@@ -37,10 +54,17 @@ func NewWebSocketClient(hub *central.Hub, writer http.ResponseWriter, request *h
 		return nil, err
 	}
 
+	remoteIp, _, err := net.SplitHostPort(request.RemoteAddr)
+	if err != nil {
+		remoteIp = request.RemoteAddr
+	}
+
 	c := &WebSocketClient{
+		remoteIp:                 remoteIp,
 		hub:                      hub,
 		conn:                     conn,
 		sendChan:                 make(chan *packets.Packet, 256),
+		closedChan:               make(chan struct{}),
 		packetsForProcessingChan: make(chan *packets.Packet, 64),
 		dbTx:                     hub.NewDbTx(),
 		logger:                   log.New(log.Writer(), "Client unknown: ", log.LstdFlags),
@@ -51,6 +75,10 @@ func NewWebSocketClient(hub *central.Hub, writer http.ResponseWriter, request *h
 
 func (c *WebSocketClient) Id() uint32 {
 	return c.id
+}
+
+func (c *WebSocketClient) RemoteIp() string {
+	return c.remoteIp
 }
 
 func (c *WebSocketClient) PacketsForProcessingChan() chan *packets.Packet {
@@ -64,7 +92,10 @@ func (c *WebSocketClient) Initialize(id uint32) {
 }
 
 func (c *WebSocketClient) ProcessMessage(senderId uint32, message packets.Msg) {
-	c.state.HandleMessage(senderId, message)
+	// The state is nil once the client has disconnected, but messages can still be on their way
+	if state := c.state; state != nil {
+		state.HandleMessage(senderId, message)
+	}
 }
 
 func (c *WebSocketClient) SocketSend(message packets.Msg) {
@@ -89,6 +120,28 @@ func (c *WebSocketClient) Broadcast(message packets.Msg, to ...[]uint32) {
 	c.hub.Broadcast(c.id, message, to...)
 }
 
+// Reads one message, giving up as soon as it's bigger than this client may send
+func (c *WebSocketClient) readMessage() ([]byte, error) {
+	_, reader, err := c.conn.NextReader()
+	if err != nil {
+		return nil, err
+	}
+
+	limit := int64(maxMessageBytes)
+	if c.isAdmin.Load() {
+		limit = maxAdminMessageBytes
+	}
+
+	data, err := io.ReadAll(io.LimitReader(reader, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, errMessageTooBig
+	}
+	return data, nil
+}
+
 func (c *WebSocketClient) ReadPump() {
 	defer func() {
 		c.logger.Println("Closing read pump")
@@ -96,7 +149,7 @@ func (c *WebSocketClient) ReadPump() {
 	}()
 
 	for {
-		_, data, err := c.conn.ReadMessage()
+		data, err := c.readMessage()
 		if err != nil {
 			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
 				c.logger.Printf("unexpected closure: %v", err)
@@ -113,10 +166,9 @@ func (c *WebSocketClient) ReadPump() {
 			continue
 		}
 
-		// To allow the client to lazily not set the sender ID, we'll assume they want to send it as themselves
-		if packet.SenderId == 0 {
-			packet.SenderId = c.id
-		}
+		// Whatever a client sends comes from that client. Never trust the sender ID in the packet: it would let
+		// anyone speak for other players and NPCs (e.g. forge a merchant's response to a sale).
+		packet.SenderId = c.id
 
 		// Try putting this out to the hub for processing, but if the channel is full, just drop it
 		select {
@@ -133,7 +185,14 @@ func (c *WebSocketClient) WritePump() {
 		c.Close("write pump closed")
 	}()
 
-	for packet := range c.sendChan {
+	for {
+		var packet *packets.Packet
+		select {
+		case packet = <-c.sendChan:
+		case <-c.closedChan:
+			return
+		}
+
 		writer, err := c.conn.NextWriter(websocket.BinaryMessage)
 		if err != nil {
 			c.logger.Printf("error getting writer for %T packet, closing client: %v", packet.Msg, err)
@@ -186,6 +245,10 @@ func (c *WebSocketClient) LevelPointMaps() *central.LevelPointMaps {
 	return c.hub.LevelPointMaps
 }
 
+func (c *WebSocketClient) RateLimits() *central.RateLimits {
+	return c.hub.RateLimits
+}
+
 func (c *WebSocketClient) SetState(state central.ClientStateHandler) {
 	prevStateName := "None"
 	if c.state != nil {
@@ -200,6 +263,9 @@ func (c *WebSocketClient) SetState(state central.ClientStateHandler) {
 
 	c.logger.Printf("Switching from state %s to %s", prevStateName, newStateName)
 
+	_, isAdmin := state.(*states.Admin)
+	c.isAdmin.Store(isAdmin)
+
 	c.state = state
 
 	if c.state != nil {
@@ -208,14 +274,15 @@ func (c *WebSocketClient) SetState(state central.ClientStateHandler) {
 	}
 }
 
+// Both pumps call this when they stop, but only the first call does anything
 func (c *WebSocketClient) Close(reason string) {
-	c.logger.Printf("Closing client connection because: %s", reason)
+	c.closeOnce.Do(func() {
+		c.logger.Printf("Closing client connection because: %s", reason)
 
-	c.SetState(nil)
+		c.SetState(nil)
 
-	c.hub.UnregisterChan <- c
-	c.conn.Close()
-	if _, closed := <-c.sendChan; !closed {
-		close(c.sendChan)
-	}
+		c.hub.UnregisterChan <- c
+		c.conn.Close()
+		close(c.closedChan)
+	})
 }

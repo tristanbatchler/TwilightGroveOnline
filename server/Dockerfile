@@ -1,5 +1,5 @@
 # Use the official Golang image for development
-FROM golang:1.23
+FROM golang:1.27.5
 
 # Set the working directory
 WORKDIR /usr/src/gameserver

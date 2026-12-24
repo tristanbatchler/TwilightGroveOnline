@@ -1,0 +1,5 @@
+.env
+main
+nohup.out
+certs/
+*.tmp

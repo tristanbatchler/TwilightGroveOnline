@@ -1,9 +1,10 @@
 package password
 
 import (
-	"math/rand"
+	"crypto/rand"
+	"log"
+	"math/big"
 	"strings"
-	"time"
 )
 
 func Generate(length int) string {
@@ -12,13 +13,16 @@ func Generate(length int) string {
 	numbers := "0123456789"
 	special := "!@#$%^&*()_+{}|:<>?-=[]\\;',./"
 	all := lowerCase + upperCase + numbers + special
-	lenAll := len(all)
+	lenAll := big.NewInt(int64(len(all)))
 
 	sb := strings.Builder{}
-	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
 
 	for i := 0; i < length; i++ {
-		sb.WriteByte(all[rng.Intn(lenAll)])
+		n, err := rand.Int(rand.Reader, lenAll)
+		if err != nil {
+			log.Fatalf("Error generating a random password: %v", err)
+		}
+		sb.WriteByte(all[n.Int64()])
 	}
 
 	return sb.String()

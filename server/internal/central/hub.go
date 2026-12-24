@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/tristanbatchler/TwilightGroveOnline/server/internal/objs"
 	"github.com/tristanbatchler/TwilightGroveOnline/server/internal/props"
 	"github.com/tristanbatchler/TwilightGroveOnline/server/internal/quests"
+	"github.com/tristanbatchler/TwilightGroveOnline/server/internal/ratelimit"
 	"github.com/tristanbatchler/TwilightGroveOnline/server/pkg/ds"
 	"github.com/tristanbatchler/TwilightGroveOnline/server/pkg/packets"
 	"github.com/tristanbatchler/TwilightGroveOnline/server/pkg/password"
@@ -76,6 +78,11 @@ type GameData struct {
 	Slurs     []string
 }
 
+type RateLimits struct {
+	FailedLogins  *ratelimit.Limiter
+	Registrations *ratelimit.Limiter
+}
+
 type LevelPointMaps struct {
 	Collisions *ds.LevelPointMap[*struct{}]
 	Doors      *ds.LevelPointMap[*objs.Door]
@@ -84,6 +91,9 @@ type LevelPointMaps struct {
 // A structure for the connected client to interface with the hub
 type ClientInterfacer interface {
 	Id() uint32
+
+	// The IP address the client connected from, or an empty string for NPCs
+	RemoteIp() string
 
 	// A channel for packets to be processed
 	PacketsForProcessingChan() chan *packets.Packet
@@ -122,6 +132,9 @@ type ClientInterfacer interface {
 	SharedGameObjects() *SharedGameObjects
 	GameData() *GameData
 	LevelPointMaps() *LevelPointMaps
+
+	// Limits on what one IP address can do
+	RateLimits() *RateLimits
 
 	// Close the client's connections and cleanup
 	Close(reason string)
@@ -165,6 +178,8 @@ type Hub struct {
 
 	// For importing inital level objects from the database to memory
 	LevelDataImporters *LevelDataImporters
+
+	RateLimits *RateLimits
 }
 
 func NewHub(dataDirPath, pgConnString string) *Hub {
@@ -199,6 +214,10 @@ func NewHub(dataDirPath, pgConnString string) *Hub {
 			Doors:      ds.NewLevelPointMap[*objs.Door](),
 		},
 		LevelDataImporters: &LevelDataImporters{},
+		RateLimits: &RateLimits{
+			FailedLogins:  ratelimit.New(10, 15*time.Minute),
+			Registrations: ratelimit.New(5, time.Hour),
+		},
 	}
 
 	hub.UtilFunctions.ItemMsgToObj = hub.itemMsgToObj
@@ -360,12 +379,22 @@ func (h *Hub) Run(adminPassword string) {
 			h.Clients.ForEach(func(clientId uint32, client ClientInterfacer) {
 				select {
 				case packet := <-client.PacketsForProcessingChan():
-					client.ProcessMessage(packet.SenderId, packet.Msg)
+					processPacket(client, packet)
 				default:
 				}
 			})
 		}
 	}
+}
+
+// Processes a packet from a client. If that panics, only this packet is lost instead of the whole server.
+func processPacket(client ClientInterfacer, packet *packets.Packet) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("Panic while processing a %T from client %d: %v\n%s", packet.Msg, client.Id(), r, debug.Stack())
+		}
+	}()
+	client.ProcessMessage(packet.SenderId, packet.Msg)
 }
 
 func (h *Hub) SetNpcClients(npcClients map[int]ClientInterfacer) {
@@ -416,8 +445,9 @@ func (h *Hub) addAdmin(defaultPassword string) {
 
 	adminUsername := "admin"
 
-	if defaultPassword == "" {
-		defaultPassword = password.Generate(10)
+	passwordIsGenerated := defaultPassword == ""
+	if passwordIsGenerated {
+		defaultPassword = password.Generate(20)
 	}
 
 	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(defaultPassword), bcrypt.DefaultCost)
@@ -431,7 +461,12 @@ func (h *Hub) addAdmin(defaultPassword string) {
 	})
 
 	if err == nil {
-		log.Printf("Admin username: %s\nAdmin password: %s", adminUsername, defaultPassword)
+		// Only log a password that can't be found anywhere else
+		if passwordIsGenerated {
+			log.Printf("Admin username: %s\nAdmin password: %s", adminUsername, defaultPassword)
+		} else {
+			log.Printf("Admin username: %s, with the password from ADMIN_PASSWORD", adminUsername)
+		}
 	} else if err != pgx.ErrNoRows {
 		log.Fatalf("Error creating admin user: %v", err)
 	} else {
@@ -508,11 +543,16 @@ func getToolPropsFromInt4Id(queries *db.Queries, toolPropertiesID pgtype.Int4) *
 }
 
 func (h *Hub) itemMsgToObj(itemMsg *packets.Item) (*objs.Item, error) {
+	if itemMsg == nil {
+		return nil, errors.New("No item given")
+	}
+
 	queries := h.NewDbTx().Queries
 
 	// This lookup ensures
 	// 1. The item exists in the database
 	// 2. The tool properties are not lost in transmission (timetimes they are nil in the packets and need to be looked up)
+	// 3. The tool properties are the real ones, not whatever strength or key a client claims its tool has
 	itemModel, err := queries.GetItem(context.Background(), db.GetItemParams{
 		Name:          itemMsg.Name,
 		Description:   itemMsg.Description,
