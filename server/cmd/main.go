@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/joho/godotenv"
 	"github.com/tristanbatchler/TwilightGroveOnline/server/internal/central"
@@ -109,7 +110,8 @@ func main() {
 	err := godotenv.Load(*configPath)
 	cfg := loadConfig()
 	if err != nil {
-		log.Printf("Error loading config file, defaulting to %+v", cfg)
+		// Don't log the config itself, it contains passwords
+		log.Printf("Error loading config file, using environment variables: %v", err)
 	}
 
 	pgConnString := fmt.Sprintf(
@@ -171,11 +173,12 @@ func main() {
 
 	// Actually start the server
 	log.Printf("Using cert at %s and key at %s", cfg.CertPath, cfg.KeyPath)
-	err = http.ListenAndServeTLS(addr, cfg.CertPath, cfg.KeyPath, nil)
+	server := &http.Server{Addr: addr, ReadHeaderTimeout: 10 * time.Second}
+	err = server.ListenAndServeTLS(cfg.CertPath, cfg.KeyPath)
 
 	if err != nil {
 		log.Printf("No certificate found (%v), starting server without TLS", err)
-		err = http.ListenAndServe(addr, nil)
+		err = server.ListenAndServe()
 		if err != nil {
 			log.Fatalf("Failed to start server: %v", err)
 		}

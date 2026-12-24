@@ -80,9 +80,25 @@ func (c *Connected) handleLoginRequest(_ uint32, message *packets.Packet_LoginRe
 
 	genericError := errors.New("invalid username or password")
 
+	failedLogins := c.client.RateLimits().FailedLogins
+	if !failedLogins.Allowed(c.client.RemoteIp()) {
+		c.logger.Printf("Too many failed logins from %s", c.client.RemoteIp())
+		c.client.SocketSend(packets.NewLoginResponse(false, errors.New("too many failed logins, please try again later")))
+		return
+	}
+
 	user, err := c.queries.GetUserByUsername(ctx, strings.ToLower(message.LoginRequest.Username))
 	if err != nil {
 		c.logger.Printf("Login failed: %v", err)
+		failedLogins.Record(c.client.RemoteIp())
+		c.client.SocketSend(packets.NewLoginResponse(false, genericError))
+		return
+	}
+
+	err = bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(message.LoginRequest.Password))
+	if err != nil {
+		c.logger.Printf("Login failed: %v", err)
+		failedLogins.Record(c.client.RemoteIp())
 		c.client.SocketSend(packets.NewLoginResponse(false, genericError))
 		return
 	}
@@ -102,13 +118,6 @@ func (c *Connected) handleLoginRequest(_ uint32, message *packets.Packet_LoginRe
 	if found {
 		c.logger.Printf("User %s is already in the game", user.Username)
 		c.client.SocketSend(packets.NewLoginResponse(false, errors.New("already logged in")))
-		return
-	}
-
-	err = bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(message.LoginRequest.Password))
-	if err != nil {
-		c.logger.Printf("Login failed: %v", err)
-		c.client.SocketSend(packets.NewLoginResponse(false, genericError))
 		return
 	}
 
@@ -169,6 +178,14 @@ func (c *Connected) handleRegisterRequest(_ uint32, message *packets.Packet_Regi
 	}
 
 	genericFailMessage := packets.NewRegisterResponse(false, errors.New("internal server error, please try again later"))
+
+	registrations := c.client.RateLimits().Registrations
+	if !registrations.Allowed(c.client.RemoteIp()) {
+		c.logger.Printf("Too many registrations from %s", c.client.RemoteIp())
+		c.client.SocketSend(packets.NewRegisterResponse(false, errors.New("too many new accounts, please try again later")))
+		return
+	}
+	registrations.Record(c.client.RemoteIp())
 
 	// Add new user
 	passwordHash, err := bcrypt.GenerateFromPassword([]byte(message.RegisterRequest.Password), bcrypt.DefaultCost)

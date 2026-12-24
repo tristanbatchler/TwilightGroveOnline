@@ -123,12 +123,16 @@ func (a *Admin) handleSqlQuery(senderId uint32, message *packets.Packet_SqlQuery
 		return
 	}
 
+	a.logger.Printf("Running SQL query: %s", message.SqlQuery.Query)
+
 	rows, err := a.client.RunSql(message.SqlQuery.Query)
 	if err != nil {
 		a.logger.Printf("Error running SQL query: %v", err)
 		a.client.SocketSend(packets.NewSqlResponse(false, err, nil, nil))
 		return
 	}
+
+	defer rows.Close()
 
 	columns := rows.FieldDescriptions()
 	columnNames := make([]string, len(columns))
@@ -159,6 +163,12 @@ func (a *Admin) handleSqlQuery(senderId uint32, message *packets.Packet_SqlQuery
 		}
 
 		rowMessages = append(rowMessages, rowMessage)
+	}
+
+	if err = rows.Err(); err != nil {
+		a.logger.Printf("Error running SQL query: %v", err)
+		a.client.SocketSend(packets.NewSqlResponse(false, err, nil, nil))
+		return
 	}
 
 	a.client.SocketSend(packets.NewSqlResponse(true, nil, columnNames, rowMessages))

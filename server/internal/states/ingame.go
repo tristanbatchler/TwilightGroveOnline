@@ -671,36 +671,9 @@ func (g *InGame) mineOre(message *packets.Packet_MineOreRequest, ore *objs.Ore) 
 	}()
 }
 
+// Looks the item up in the database, so nothing about it (value, tool strength, key...) is taken from the message
 func (g *InGame) itemObjFromMessage(itemMsg *packets.Item) (*objs.Item, error) {
-	itemModel, err := g.queries.GetItem(context.Background(), db.GetItemParams{
-		Name:          itemMsg.Name,
-		Description:   itemMsg.Description,
-		Value:         itemMsg.Value,
-		SpriteRegionX: itemMsg.SpriteRegionX,
-		SpriteRegionY: itemMsg.SpriteRegionY,
-		GrantsVip:     itemMsg.GrantsVip,
-		Tradeable:     itemMsg.Tradeable,
-	})
-	if err != nil {
-		g.logger.Printf("Failed to get item from the database: %v", err)
-		return nil, err
-	}
-
-	toolPropsMsg := itemMsg.ToolProps
-	var toolProps *props.ToolProps
-	if toolPropsMsg != nil {
-		toolProps = props.NewToolProps(toolPropsMsg.Strength, toolPropsMsg.LevelRequired, props.NoneHarvestable, toolPropsMsg.KeyId, itemModel.ToolPropertiesID.Int32)
-		switch toolPropsMsg.Harvests {
-		case packets.Harvestable_NONE:
-			toolProps.Harvests = props.NoneHarvestable
-		case packets.Harvestable_SHRUB:
-			toolProps.Harvests = props.ShrubHarvestable
-		case packets.Harvestable_ORE:
-			toolProps.Harvests = props.OreHarvestable
-		}
-	}
-
-	return objs.NewItem(itemMsg.Name, itemMsg.Description, itemMsg.Value, itemMsg.SpriteRegionX, itemMsg.SpriteRegionY, toolProps, itemModel.GrantsVip, itemModel.Tradeable, itemModel.ID), nil
+	return g.client.UtilFunctions().ItemMsgToObj(itemMsg)
 }
 
 func (g *InGame) questFromMessage(questInfoMsg *packets.QuestInfo) (*quests.Quest, error) {
@@ -740,6 +713,12 @@ func (g *InGame) handleDropItemRequest(senderId uint32, message *packets.Packet_
 
 	itemMsg := message.DropItemRequest.Item
 
+	if itemMsg == nil || message.DropItemRequest.Quantity == 0 {
+		g.logger.Println("Received a drop item request with no item or quantity, ignoring")
+		g.client.SocketSend(packets.NewDropItemResponse(false, nil, 0, errors.New("Nothing to drop")))
+		return
+	}
+
 	if !itemMsg.Tradeable {
 		g.logger.Printf("Client tried to drop an item that isn't tradeable: %s", itemMsg.Name)
 		g.client.SocketSend(packets.NewDropItemResponse(false, nil, 0, errors.New("This item can't be dropped")))
@@ -749,6 +728,7 @@ func (g *InGame) handleDropItemRequest(senderId uint32, message *packets.Packet_
 	itemObj, err := g.itemObjFromMessage(itemMsg)
 	if err != nil {
 		g.client.SocketSend(packets.NewDropItemResponse(false, nil, 0, errors.New("Can't drop that right now")))
+		return
 	}
 
 	// Check the item's in the player's inventory
@@ -820,6 +800,25 @@ func (g *InGame) checkActorIsInteractable(actorId uint32) error {
 	return nil
 }
 
+// The merchant might move a little while the player is browsing, so this is more lenient than isActorInRange, which
+// already had to pass to open the shop
+func (g *InGame) checkShopIsReachable(shopOwnerActorId uint32) error {
+	const maxDistance = 5
+
+	merchant, exists := g.client.SharedGameObjects().Actors.Get(shopOwnerActorId)
+	if !exists || !merchant.IsNpc || merchant.LevelId != g.levelId {
+		g.logger.Printf("Tried to trade with client ID %d, who isn't a merchant in this level", shopOwnerActorId)
+		return errors.New("That person is unknown")
+	}
+
+	if abs(g.player.X-merchant.X) > maxDistance || abs(g.player.Y-merchant.Y) > maxDistance {
+		g.logger.Printf("Tried to trade with client ID %d, but they're not in range", shopOwnerActorId)
+		return fmt.Errorf("%s is too far away", merchant.Name)
+	}
+
+	return nil
+}
+
 func (g *InGame) handleInteractWithNpcRequest(senderId uint32, message *packets.Packet_InteractWithNpcRequest) {
 	if senderId != g.client.Id() {
 		g.logger.Printf("Received an interact with NPC request from client %d, but we only accept requests from ourselves - ignoring", senderId)
@@ -855,23 +854,31 @@ func (g *InGame) handleBuyRequest(senderId uint32, message *packets.Packet_BuyRe
 
 	g.maybeCancelHarvestTimer()
 
-	if g.inventory.GetItemQuantity(*items.GoldBars) < uint32(message.BuyRequest.Item.Value)*uint32(message.BuyRequest.Quantity) {
-		g.client.SocketSend(packets.NewBuyResponse(false, message.BuyRequest.ShopOwnerActorId, nil, errors.New("Not enough gold to buy that")))
+	shopOwnerActorId := message.BuyRequest.ShopOwnerActorId
+
+	if message.BuyRequest.Item == nil || message.BuyRequest.Quantity == 0 {
+		g.logger.Println("Received a buy request with no item or quantity, ignoring")
+		g.client.SocketSend(packets.NewBuyResponse(false, shopOwnerActorId, nil, errors.New("Nothing to buy")))
 		return
 	}
 
-	shopOwnerActorId := message.BuyRequest.ShopOwnerActorId
+	if err := g.checkShopIsReachable(shopOwnerActorId); err != nil {
+		g.client.SocketSend(packets.NewBuyResponse(false, shopOwnerActorId, nil, err))
+		return
+	}
 
-	// TODO: Normally I would check if the actor is in range, but the problem is the actor might
-	// move while the client is interacting with them. So I think for now, I don't care. There is
-	// still a check in the InteractWithNpcRequest handler to make sure the actor is in range when
-	// the client tries to interact with them. The solution will probably be to set a flag on the
-	// actor when they're being interacted with, and then check that flag in the BuyRequest handler.
-	// err := g.checkActorIsInteractable(shopOwnerActorId)
-	// if err != nil {
-	// 	g.client.SocketSend(packets.NewBuyResponse(false, shopOwnerActorId, nil, err))
-	// 	return
-	// }
+	itemObj, err := g.itemObjFromMessage(message.BuyRequest.Item)
+	if err != nil {
+		g.client.SocketSend(packets.NewBuyResponse(false, shopOwnerActorId, nil, errors.New("Can't buy that item right now")))
+		return
+	}
+
+	// 64 bits, because a big quantity would wrap a 32-bit price around to something affordable
+	price := uint64(itemObj.Value) * uint64(message.BuyRequest.Quantity)
+	if uint64(g.inventory.GetItemQuantity(*items.GoldBars)) < price {
+		g.client.SocketSend(packets.NewBuyResponse(false, message.BuyRequest.ShopOwnerActorId, nil, errors.New("Not enough gold to buy that")))
+		return
+	}
 
 	g.client.PassToPeer(message, shopOwnerActorId)
 }
@@ -928,6 +935,11 @@ func (g *InGame) handleSellRequest(senderId uint32, message *packets.Packet_Sell
 	}
 
 	shopOwnerActorId := message.SellRequest.ShopOwnerActorId
+
+	if err := g.checkShopIsReachable(shopOwnerActorId); err != nil {
+		g.client.SocketSend(packets.NewSellResponse(false, shopOwnerActorId, nil, err))
+		return
+	}
 
 	requiredItemQty := uint32(message.SellRequest.Quantity)
 	if requiredItemQty <= 0 {

@@ -35,6 +35,10 @@ func (c *DummyClient) Id() uint32 {
 	return c.id
 }
 
+func (c *DummyClient) RemoteIp() string {
+	return ""
+}
+
 func (c *DummyClient) PacketsForProcessingChan() chan *packets.Packet {
 	return c.packetsForProcessingChan
 }
@@ -46,7 +50,9 @@ func (c *DummyClient) Initialize(id uint32) {
 }
 
 func (c *DummyClient) ProcessMessage(senderId uint32, message packets.Msg) {
-	c.state.HandleMessage(senderId, message)
+	if state := c.state; state != nil {
+		state.HandleMessage(senderId, message)
+	}
 }
 
 func (c *DummyClient) SocketSend(message packets.Msg) {
@@ -95,6 +101,10 @@ func (c *DummyClient) GameData() *central.GameData {
 
 func (c *DummyClient) LevelPointMaps() *central.LevelPointMaps {
 	return c.hub.LevelPointMaps
+}
+
+func (c *DummyClient) RateLimits() *central.RateLimits {
+	return c.hub.RateLimits
 }
 
 func (c *DummyClient) SetState(state central.ClientStateHandler) {
