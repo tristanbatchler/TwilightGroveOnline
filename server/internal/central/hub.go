@@ -25,7 +25,6 @@ import (
 	"github.com/tristanbatchler/TwilightGroveOnline/server/internal/ratelimit"
 	"github.com/tristanbatchler/TwilightGroveOnline/server/pkg/ds"
 	"github.com/tristanbatchler/TwilightGroveOnline/server/pkg/packets"
-	"github.com/tristanbatchler/TwilightGroveOnline/server/pkg/password"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -445,9 +444,10 @@ func (h *Hub) addAdmin(defaultPassword string) {
 
 	adminUsername := "admin"
 
-	passwordIsGenerated := defaultPassword == ""
-	if passwordIsGenerated {
-		defaultPassword = password.Generate(20)
+	if defaultPassword == "" {
+		if _, err := h.NewDbTx().Queries.GetUserByUsername(ctx, adminUsername); err != nil {
+			log.Fatalf("Set ADMIN_PASSWORD to create the admin account (%v)", err)
+		}
 	}
 
 	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(defaultPassword), bcrypt.DefaultCost)
@@ -461,12 +461,7 @@ func (h *Hub) addAdmin(defaultPassword string) {
 	})
 
 	if err == nil {
-		// Only log a password that can't be found anywhere else
-		if passwordIsGenerated {
-			log.Printf("Admin username: %s\nAdmin password: %s", adminUsername, defaultPassword)
-		} else {
-			log.Printf("Admin username: %s, with the password from ADMIN_PASSWORD", adminUsername)
-		}
+		log.Printf("Admin user created with the password from ADMIN_PASSWORD")
 	} else if err != pgx.ErrNoRows {
 		log.Fatalf("Error creating admin user: %v", err)
 	} else {
