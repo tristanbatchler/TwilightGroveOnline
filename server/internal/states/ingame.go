@@ -157,7 +157,7 @@ func (g *InGame) handleChat(senderId uint32, message *packets.Packet_Chat) {
 				g.client.SocketSend(packets.NewServerMessage("You are not an admin"))
 				return
 			}
-			levelId, err := strconv.Atoi(strings.TrimPrefix(censoredText, "/level "))
+			levelId, err := strconv.ParseInt(strings.TrimPrefix(censoredText, "/level "), 10, 32)
 			if err != nil {
 				g.logger.Printf("Failed to parse level ID: %v", err)
 				return
